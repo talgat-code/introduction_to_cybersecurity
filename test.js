@@ -26,5 +26,10 @@ for (const t of T) {
 }
 for (const m of MATCH) { assert.equal(m.r.length, 10, m.id); for (const [c, ru, en] of m.r) assert(m.c[c] && ru && en); assert(new Set(m.r.map(r => r[0])).size === m.c.length); }
 assert(IPT.check(SCEN.find(s => s.id === "malware"), "iptables -P FORWARD DROP").score < 20);
+const ab = (id, t) => IPT.check(SCEN.find(s => s.id === id), t).score, A1 = "iptables -A FORWARD -p icmp -s 192.168.1.5 -d 192.168.2.10 -j ACCEPT\n", B1 = "iptables -A INPUT -p icmp -s 192.168.1.5 -j ";
+assert.equal(ab("ab1", A1 + B1 + "DROP"), 20); assert.equal(ab("ab1", A1), 10); assert.equal(ab("ab1", A1 + B1 + "REJECT"), 10, "silently means DROP");
+assert.equal(ab("ab1", A1.replace("FORWARD", "INPUT")), 0, "wrong chain"); assert.equal(ab("ab1", A1.replace("-d 192.168.2.10 ", "")), 5, "too broad"); assert.equal(ab("ab1", "iptables -P INPUT DROP"), 0);
+assert.equal(ab("ab8", "iptables -A FORWARD -i eth1 -o eth0 -j ACCEPT\niptables -A INPUT -p tcp -s 192.168.1.10 --dport 22 -j ACCEPT\niptables -A INPUT -p tcp --dport 22 -j DROP"), 20);
+for (const s of SCEN.filter(s => s.ab)) assert(pair(s.ab) && pair(s.q) && pair(s.note) && s.net.every(pair) && s.req.length === 4, s.id);
 console.log("ok", T.length, "topics", T.reduce((n, t) => n + t.quiz.length, 0), "questions", T.reduce((n, t) => n + t.terms.length, 0), "terms", MATCH.length, "tables", SCEN.length, "scenarios");
 console.log("EN words per answer:", T.map(t => t.id + ":" + t.p.reduce((n, x) => n + x[2][1].split(/\s+/).length, 0)).join(" "));

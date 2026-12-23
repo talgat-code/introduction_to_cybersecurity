@@ -76,24 +76,28 @@ const IPT = (() => {
     return { fw, errors, count };
   }
 
-  // Returns "rule" or "policy" when the packet passes and "" when it is dropped.
-  function send(fw, k) {
+  // Returns the target of the first rule that matches the packet, or null.
+  function hit(fw, k) {
     const x = (c, test) => !c || test(c.v) !== c.neg;
     const inP = (l, n) => l.some(([a, b]) => n >= a && n <= b);
     for (const r of fw.rules[k.chain]) {
       if (r.j === "LOG") continue;
       if (x(r.p, v => v === "all" || v === k.p) && x(r.s, v => inNet(k.s, v)) && x(r.d, v => inNet(k.d, v)) && x(r.i, v => v === k.i) && x(r.o, v => v === k.o)
-        && x(r.dport, v => inP(v, k.dp)) && x(r.sport, v => inP(v, k.sp ?? 50000)) && (!r.state || r.state.includes(k.st)) && (!r.icmp || r.icmp === k.icmp)) return r.j === "ACCEPT" ? "rule" : "";
+        && x(r.dport, v => inP(v, k.dp)) && x(r.sport, v => inP(v, k.sp ?? 50000)) && (!r.state || r.state.includes(k.st)) && (!r.icmp || r.icmp === k.icmp)) return r.j;
     }
-    return fw.policy[k.chain] === "ACCEPT" ? "policy" : "";
+    return null;
   }
+  // Returns "rule" or "policy" when the packet passes and "" when it is dropped.
+  const send = (fw, k) => { const j = hit(fw, k); return j ? j === "ACCEPT" ? "rule" : "" : fw.policy[k.chain] === "ACCEPT" ? "policy" : ""; };
 
   // An allowed packet counts only if a rule allows it: an open policy must not earn points.
-  // want: 1 allowed by a rule, 0 dropped, 2 passes either by a rule or by the policy.
+  // want: 1 allowed by a rule, 0 dropped, 2 passes either by a rule or by the policy,
+  // 3 no rule allows it, 4 no rule blocks it, "DROP" or "REJECT" a rule with exactly this target.
   // Returns the score out of 20 plus the result of every requirement.
   function check(sc, text) {
     const { fw, errors, count } = parse(text);
-    const res = sc.req.map(r => ({ t: r.t, opt: r.opt, ok: count > 0 && r.k.every(([want, pk]) => (p => want === 2 ? !!p : p === (want ? "rule" : ""))(send(fw, { chain: "INPUT", p: "tcp", s: "8.8.8.8", d: sc.ip, i: "eth0", o: "eth0", st: "NEW", ...pk }))) }));
+    const ok = (w, k) => { const j = hit(fw, k), p = send(fw, k); return typeof w === "string" ? j === w : w === 4 ? !["DROP", "REJECT"].includes(j) : w === 3 ? j !== "ACCEPT" : w === 2 ? !!p : p === (w ? "rule" : ""); };
+    const res = sc.req.map(r => ({ t: r.t, opt: r.opt, ok: count > 0 && r.k.every(([want, pk]) => ok(want, { chain: "INPUT", p: "tcp", s: "8.8.8.8", d: sc.ip, i: "eth0", o: "eth0", st: "NEW", ...pk })) }));
     const main = res.filter(r => !r.opt), good = main.filter(r => r.ok).length;
     return { errors, res, score: Math.max(0, Math.round(20 * good / main.length) - errors.length) };
   }
@@ -175,4 +179,90 @@ SCEN.push({ id: "malware", ip: "203.0.113.66", t: ["Блокировка вре�
   note: ["Пакеты идут через маршрутизатор, поэтому цепочка FORWARD. Ключ -I ставит правило первым, чтобы его не опередило разрешающее. На эту же связку, оповещение IDS и правило межсетевого экрана, в курсе есть лабораторная 21.1.7.", "The packets pass through the router, so the chain is FORWARD. The -I option puts the rule first, so no allow rule comes before it. Lab 21.1.7 in the course covers the same pair: an IDS alert and a firewall rule."],
   req: [{ t: ["Доступ к 203.0.113.66:6666 закрыт", "Access to 203.0.113.66:6666 is closed"], k: [[0, { chain: "FORWARD", s: "192.168.10.5", d: "203.0.113.66", dp: 6666, i: "eth1", o: "eth0" }], [0, { chain: "FORWARD", s: "192.168.10.77", d: "203.0.113.66", dp: 6666, i: "eth1", o: "eth0" }]] }, { t: ["Остальной трафик проходит", "Other traffic passes"], k: [[2, { chain: "FORWARD", s: "192.168.10.5", dp: 443, d: "8.8.8.8", i: "eth1", o: "eth0" }], [2, { chain: "FORWARD", s: "192.168.10.5", d: "8.8.8.8", dp: 6666, i: "eth1", o: "eth0" }]] }],
   sol: "iptables -I FORWARD -p tcp -s 192.168.10.0/24 -d 203.0.113.66 --dport 6666 -j DROP" });
+// Short exam format: a table of devices, then a) and b), one rule each. Every part is worth 10: 5 for a working rule, 5 for a precise one.
+const via = (s, d, x) => ({ chain: "FORWARD", s, d, ...x }), to = (s, d, x) => ({ s, d, ...x }), from = (s, d, x) => ({ chain: "OUTPUT", s, d, ...x });
+const PING = { p: "icmp", icmp: "echo-request" }, PONG = { p: "icmp", icmp: "echo-reply" }, UNR = { p: "icmp", icmp: "destination-unreachable" };
+const part = (l, t, k, other) => [{ t: t.map(x => `${l}) ${x}`), k }, { t: [`${l}) Правило точное: лишние пакеты под него не попадают`, `${l}) The rule is precise: it does not match other packets`], k: [...k, ...other] }];
+SCEN.push(
+  { id: "ab1", t: ["1. ICMP", "1. ICMP"], net: [["H5", "192.168.1.5"], ["H10", "192.168.2.10"], ["R1", "192.168.1.1"]],
+    q: ["Сеть состоит из двух узлов, соединённых через Linux-маршрутизатор R1.", "A network consists of two hosts connected through a Linux router R1."],
+    ab: ["a) Напишите на R1 правило iptables, которое разрешает узлу H5 отправлять пакеты ICMP узлу H10.\nb) Напишите на R1 правило iptables, которое молча отбрасывает все пакеты ICMP от узла H5 к самому маршрутизатору R1.", "a) Write an iptables rule on router R1 to allow host H5 to send ICMP packets to host H10.\nb) Write an iptables rule on router R1 to silently drop all ICMP packets sent from host H5 to router R1 itself."],
+    note: ["a) H10 находится за маршрутизатором, пакет идёт через R1: FORWARD. b) Получатель сам R1: INPUT. «Silently drop» означает DROP: REJECT отправил бы отправителю сообщение об ошибке. Сказано «ICMP packets», а не «ping», поэтому --icmp-type не нужен.", "a) H10 is behind the router, so the packet passes through R1: FORWARD. b) The receiver is R1 itself: INPUT. \"Silently drop\" means DROP: REJECT would send an error message to the sender. The task says \"ICMP packets\", not \"ping\", so --icmp-type is not needed."],
+    req: [...part("a", ["Любой ICMP от H5 к H10 разрешён правилом", "Any ICMP from H5 to H10 is allowed by a rule"], [[1, via("192.168.1.5", "192.168.2.10", PING)], [1, via("192.168.1.5", "192.168.2.10", UNR)]], [[3, via("192.168.1.6", "192.168.2.10", PING)], [3, via("192.168.1.5", "192.168.2.11", PING)], [3, via("192.168.1.5", "192.168.2.10", { dp: 80 })]]),
+      ...part("b", ["Любой ICMP от H5 к R1 отброшен через DROP", "Any ICMP from H5 to R1 is dropped with DROP"], [["DROP", to("192.168.1.5", "192.168.1.1", PING)], ["DROP", to("192.168.1.5", "192.168.1.1", UNR)]], [[4, to("192.168.1.6", "192.168.1.1", PING)], [4, to("192.168.1.5", "192.168.1.1", { dp: 22 })]])],
+    sol: `# a) through R1: FORWARD
+iptables -A FORWARD -p icmp -s 192.168.1.5 -d 192.168.2.10 -j ACCEPT
+# b) to R1 itself: INPUT
+iptables -A INPUT -p icmp -s 192.168.1.5 -d 192.168.1.1 -j DROP` },
+  { id: "ab2", t: ["2. SSH и Telnet", "2. SSH and Telnet"], net: [["Admin", "10.0.1.10"], ["Server", "10.0.2.20"], ["R1", "10.0.1.1"]],
+    q: ["Компьютер администратора (сеть 10.0.1.0/24) и сервер соединены через Linux-маршрутизатор R1.", "The administrator's computer (network 10.0.1.0/24) and a server are connected through a Linux router R1."],
+    ab: ["a) Напишите на R1 правило, которое разрешает узлу Admin подключаться к узлу Server по SSH.\nb) Напишите на R1 правило, которое молча отбрасывает подключения Telnet из сети 10.0.1.0/24 к самому R1.", "a) Write an iptables rule on router R1 to allow host Admin to connect to host Server using SSH.\nb) Write an iptables rule on router R1 to silently drop Telnet connections from network 10.0.1.0/24 to router R1 itself."],
+    note: ["Номера портов в задании не даны, их надо помнить: SSH 22, Telnet 23, оба TCP. Перед --dport обязательно -p tcp. В пункте b источник не один узел, а вся сеть с маской /24.", "The task does not give the port numbers, so remember them: SSH 22, Telnet 23, both TCP. --dport always needs -p tcp. In part b the source is a whole /24 network, not one host."],
+    req: [...part("a", ["SSH от Admin к Server разрешён правилом", "SSH from Admin to Server is allowed by a rule"], [[1, via("10.0.1.10", "10.0.2.20", { dp: 22 })]], [[3, via("10.0.1.11", "10.0.2.20", { dp: 22 })], [3, via("10.0.1.10", "10.0.2.21", { dp: 22 })], [3, via("10.0.1.10", "10.0.2.20", { dp: 23 })]]),
+      ...part("b", ["Telnet из 10.0.1.0/24 к R1 отброшен через DROP", "Telnet from 10.0.1.0/24 to R1 is dropped with DROP"], [["DROP", to("10.0.1.10", "10.0.1.1", { dp: 23 })], ["DROP", to("10.0.1.200", "10.0.1.1", { dp: 23 })]], [[4, to("10.0.1.10", "10.0.1.1", { dp: 22 })], [4, to("10.0.2.20", "10.0.1.1", { dp: 23 })]])],
+    sol: `# a) through R1: FORWARD, SSH = TCP 22
+iptables -A FORWARD -p tcp -s 10.0.1.10 -d 10.0.2.20 --dport 22 -j ACCEPT
+# b) to R1 itself: INPUT, Telnet = TCP 23
+iptables -A INPUT -p tcp -s 10.0.1.0/24 -d 10.0.1.1 --dport 23 -j DROP` },
+  { id: "ab3", t: ["3. DNS и OUTPUT", "3. DNS and OUTPUT"], net: [["LAN", "192.168.10.0/24"], ["DNS server", "192.168.20.53"], ["R1", "192.168.10.1"]],
+    q: ["Локальная сеть обращается к DNS-серверу через Linux-маршрутизатор R1.", "A local network reaches a DNS server through a Linux router R1."],
+    ab: ["a) Напишите на R1 правило, которое разрешает сети LAN отправлять DNS-запросы (UDP) узлу DNS server.\nb) Напишите на R1 правило, которое молча отбрасывает DNS-запросы (UDP), отправленные самим R1 на 8.8.8.8.", "a) Write an iptables rule on router R1 to allow the LAN to send DNS queries (UDP) to the DNS server.\nb) Write an iptables rule on router R1 to silently drop DNS queries (UDP) sent by router R1 itself to 8.8.8.8."],
+    note: ["Пункт b проверяет третью цепочку: пакет создал сам R1, значит OUTPUT. DNS использует порт 53.", "Part b tests the third chain: R1 itself created the packet, so use OUTPUT. DNS uses port 53."],
+    req: [...part("a", ["DNS по UDP из LAN к серверу разрешён правилом", "DNS over UDP from the LAN to the server is allowed by a rule"], [[1, via("192.168.10.7", "192.168.20.53", { p: "udp", dp: 53 })], [1, via("192.168.10.200", "192.168.20.53", { p: "udp", dp: 53 })]], [[3, via("192.168.11.7", "192.168.20.53", { p: "udp", dp: 53 })], [3, via("192.168.10.7", "192.168.20.54", { p: "udp", dp: 53 })], [3, via("192.168.10.7", "192.168.20.53", { p: "udp", dp: 161 })]]),
+      ...part("b", ["DNS от R1 к 8.8.8.8 отброшен через DROP", "DNS from R1 to 8.8.8.8 is dropped with DROP"], [["DROP", from("192.168.10.1", "8.8.8.8", { p: "udp", dp: 53 })]], [[4, from("192.168.10.1", "192.168.20.53", { p: "udp", dp: 53 })], [4, from("192.168.10.1", "8.8.8.8", { p: "udp", dp: 123 })]])],
+    sol: `# a) through R1: FORWARD, DNS = UDP 53
+iptables -A FORWARD -p udp -s 192.168.10.0/24 -d 192.168.20.53 --dport 53 -j ACCEPT
+# b) created by R1 itself: OUTPUT
+iptables -A OUTPUT -p udp -d 8.8.8.8 --dport 53 -j DROP` },
+  { id: "ab4", t: ["4. REJECT или DROP", "4. REJECT or DROP"], net: [["H5", "192.168.1.5"], ["H10", "192.168.2.10"], ["R1", "192.168.1.1"]],
+    q: ["Два узла соединены через Linux-маршрутизатор R1. Внешняя сеть 203.0.113.0/24 атакует R1.", "Two hosts are connected through a Linux router R1. The external network 203.0.113.0/24 is attacking R1."],
+    ab: ["a) Напишите на R1 правило, которое запрещает узлу H5 обращаться к узлу H10 по HTTP и сообщает отправителю об отказе.\nb) Напишите на R1 правило, которое молча отбрасывает весь трафик из сети 203.0.113.0/24 к самому R1.", "a) Write an iptables rule on router R1 to block HTTP traffic from host H5 to host H10 and notify the sender that it was refused.\nb) Write an iptables rule on router R1 to silently drop all traffic from network 203.0.113.0/24 to router R1 itself."],
+    note: ["Слово в задании выбирает действие: «silently» = DROP, «notify the sender», «send an error» = REJECT. «All traffic» значит без -p и без порта.", "The wording picks the target: \"silently\" = DROP, \"notify the sender\" or \"send an error\" = REJECT. \"All traffic\" means no -p and no port."],
+    req: [...part("a", ["HTTP от H5 к H10 отклонён через REJECT", "HTTP from H5 to H10 is refused with REJECT"], [["REJECT", via("192.168.1.5", "192.168.2.10", { dp: 80 })]], [[4, via("192.168.1.6", "192.168.2.10", { dp: 80 })], [4, via("192.168.1.5", "192.168.2.11", { dp: 80 })], [4, via("192.168.1.5", "192.168.2.10", { dp: 443 })]]),
+      ...part("b", ["Весь трафик из 203.0.113.0/24 к R1 отброшен через DROP", "All traffic from 203.0.113.0/24 to R1 is dropped with DROP"], [["DROP", to("203.0.113.9", "192.168.1.1", { dp: 22 })], ["DROP", to("203.0.113.200", "192.168.1.1", PING)], ["DROP", to("203.0.113.9", "192.168.1.1", { p: "udp", dp: 53 })]], [[4, to("203.0.114.9", "192.168.1.1", { dp: 22 })], [4, to("192.168.1.5", "192.168.1.1", { dp: 22 })]])],
+    sol: `# a) through R1: FORWARD, notify the sender = REJECT
+iptables -A FORWARD -p tcp -s 192.168.1.5 -d 192.168.2.10 --dport 80 -j REJECT
+# b) to R1 itself: INPUT, silently = DROP
+iptables -A INPUT -s 203.0.113.0/24 -d 192.168.1.1 -j DROP` },
+  { id: "ab5", t: ["5. Только ping", "5. Ping only"], net: [["H5", "192.168.1.5"], ["H10", "192.168.2.10"], ["R1", "192.168.1.1"]],
+    q: ["Два узла соединены через Linux-маршрутизатор R1. H5 должен пинговать H10, но не наоборот.", "Two hosts are connected through a Linux router R1. H5 must be able to ping H10, but not the other way round."],
+    ab: ["a) Напишите на R1 правило, которое разрешает узлу H5 отправлять узлу H10 только эхо-запросы ICMP.\nb) Напишите на R1 правило, которое разрешает узлу H10 отправлять узлу H5 только эхо-ответы ICMP.", "a) Write an iptables rule on router R1 to allow host H5 to send only ICMP echo requests to host H10.\nb) Write an iptables rule on router R1 to allow host H10 to send only ICMP echo replies to host H5."],
+    note: ["Ping состоит из двух пакетов: echo-request (тип 8) туда и echo-reply (тип 0) обратно. В пункте b источник и получатель меняются местами.", "A ping is two packets: echo-request (type 8) there and echo-reply (type 0) back. In part b the source and the destination swap places."],
+    req: [...part("a", ["Эхо-запрос от H5 к H10 разрешён правилом", "Echo request from H5 to H10 is allowed by a rule"], [[1, via("192.168.1.5", "192.168.2.10", PING)]], [[3, via("192.168.1.5", "192.168.2.10", UNR)], [3, via("192.168.1.6", "192.168.2.10", PING)], [3, via("192.168.1.5", "192.168.2.11", PING)]]),
+      ...part("b", ["Эхо-ответ от H10 к H5 разрешён правилом", "Echo reply from H10 to H5 is allowed by a rule"], [[1, via("192.168.2.10", "192.168.1.5", { ...PONG, st: "ESTABLISHED" })]], [[3, via("192.168.2.10", "192.168.1.5", PING)], [3, via("192.168.2.11", "192.168.1.5", { ...PONG, st: "ESTABLISHED" })]])],
+    sol: `# a) echo-request = type 8
+iptables -A FORWARD -p icmp --icmp-type echo-request -s 192.168.1.5 -d 192.168.2.10 -j ACCEPT
+# b) echo-reply = type 0, the other direction
+iptables -A FORWARD -p icmp --icmp-type echo-reply -s 192.168.2.10 -d 192.168.1.5 -j ACCEPT` },
+  { id: "ab6", t: ["6. Несколько портов", "6. Several ports"], net: [["LAN", "192.168.1.0/24"], ["H7", "192.168.1.7"], ["Web server", "192.168.2.80"], ["R1", "192.168.1.1"]],
+    q: ["Локальная сеть обращается к веб-серверу через Linux-маршрутизатор R1. Узел H7 заражён.", "A local network reaches a web server through a Linux router R1. Host H7 is infected."],
+    ab: ["a) Напишите на R1 правило, которое разрешает сети LAN обращаться к узлу Web server по HTTP и HTTPS.\nb) Напишите на R1 правило, которое молча отбрасывает пакеты UDP от узла H7 к узлу Web server на порты с 6000 по 6010.", "a) Write an iptables rule on router R1 to allow the LAN to access the web server using HTTP and HTTPS.\nb) Write an iptables rule on router R1 to silently drop UDP packets from host H7 to the web server on ports 6000 to 6010."],
+    note: ["Список портов: -m multiport --dports 80,443. Диапазон: --dport 6000:6010, через двоеточие и без multiport. Два отдельных правила в пункте a тоже верны.", "A list of ports: -m multiport --dports 80,443. A range: --dport 6000:6010, with a colon and without multiport. Two separate rules in part a are also correct."],
+    req: [...part("a", ["HTTP и HTTPS из LAN к серверу разрешены правилом", "HTTP and HTTPS from the LAN to the server are allowed by a rule"], [[1, via("192.168.1.20", "192.168.2.80", { dp: 80 })], [1, via("192.168.1.200", "192.168.2.80", { dp: 443 })]], [[3, via("192.168.1.20", "192.168.2.80", { dp: 22 })], [3, via("192.168.3.20", "192.168.2.80", { dp: 80 })], [3, via("192.168.1.20", "192.168.2.81", { dp: 443 })]]),
+      ...part("b", ["UDP 6000–6010 от H7 отброшен через DROP", "UDP 6000–6010 from H7 is dropped with DROP"], [["DROP", via("192.168.1.7", "192.168.2.80", { p: "udp", dp: 6000 })], ["DROP", via("192.168.1.7", "192.168.2.80", { p: "udp", dp: 6010 })]], [[4, via("192.168.1.7", "192.168.2.80", { p: "udp", dp: 6011 })], [4, via("192.168.1.8", "192.168.2.80", { p: "udp", dp: 6005 })], [4, via("192.168.1.7", "192.168.2.81", { p: "udp", dp: 6005 })]])],
+    sol: `# a) a list of ports: multiport
+iptables -A FORWARD -p tcp -s 192.168.1.0/24 -d 192.168.2.80 -m multiport --dports 80,443 -j ACCEPT
+# b) a range of ports: from:to
+iptables -A FORWARD -p udp -s 192.168.1.7 -d 192.168.2.80 --dport 6000:6010 -j DROP` },
+  { id: "ab7", t: ["7. Состояния соединений", "7. Connection states"], net: [["LAN", "192.168.1.0/24"], ["DMZ", "192.168.2.0/24"], ["R1", "192.168.1.1"]],
+    q: ["Локальная сеть и DMZ соединены через Linux-маршрутизатор R1. Соединения открывает только LAN.", "A LAN and a DMZ are connected through a Linux router R1. Only the LAN opens connections."],
+    ab: ["a) Напишите на R1 правило, которое разрешает пакеты из DMZ в LAN, если они относятся к уже установленным соединениям.\nb) Напишите на R1 правило, которое молча отбрасывает новые соединения из DMZ в LAN.", "a) Write an iptables rule on router R1 to allow packets from the DMZ to the LAN that belong to established connections.\nb) Write an iptables rule on router R1 to silently drop new connections from the DMZ to the LAN."],
+    note: ["Состояние указывают через -m conntrack --ctstate (или старый вариант -m state --state). NEW: первый пакет соединения, ESTABLISHED: ответы, RELATED: связанные, например ошибка ICMP.", "The state is set with -m conntrack --ctstate (or the older -m state --state). NEW is the first packet of a connection, ESTABLISHED means replies, RELATED means linked traffic, such as an ICMP error."],
+    req: [...part("a", ["Пакеты установленных соединений разрешены правилом", "Packets of established connections are allowed by a rule"], [[1, via("192.168.2.9", "192.168.1.9", { sp: 443, dp: 50000, st: "ESTABLISHED" })]], [[3, via("192.168.2.9", "192.168.1.9", { dp: 22 })]]),
+      ...part("b", ["Новые соединения из DMZ в LAN отброшены через DROP", "New connections from the DMZ to the LAN are dropped with DROP"], [["DROP", via("192.168.2.9", "192.168.1.9", { dp: 22 })], ["DROP", via("192.168.2.200", "192.168.1.9", { p: "udp", dp: 53 })]], [[4, via("192.168.1.9", "192.168.2.9", { dp: 80 })], [4, via("192.168.2.9", "192.168.1.9", { sp: 443, dp: 50000, st: "ESTABLISHED" })]])],
+    sol: `# a) replies only
+iptables -A FORWARD -s 192.168.2.0/24 -d 192.168.1.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+# b) first packets of new connections
+iptables -A FORWARD -s 192.168.2.0/24 -d 192.168.1.0/24 -m conntrack --ctstate NEW -j DROP` },
+  { id: "ab8", t: ["8. Интерфейсы и «кроме»", "8. Interfaces and \"except\""], net: [["Admin", "192.168.1.10"], ["R1, eth1 (LAN)", "192.168.1.1"], ["R1, eth0 (Internet)", "198.51.100.1"]],
+    q: ["Linux-маршрутизатор R1 соединяет локальную сеть (eth1) с интернетом (eth0).", "A Linux router R1 connects a local network (eth1) to the internet (eth0)."],
+    ab: ["a) Напишите на R1 правило, которое разрешает весь трафик, пришедший через eth1 и уходящий через eth0.\nb) Напишите на R1 правило, которое молча отбрасывает подключения SSH к самому R1 от всех узлов, кроме Admin.", "a) Write an iptables rule on router R1 to allow all traffic that arrives on eth1 and leaves through eth0.\nb) Write an iptables rule on router R1 to silently drop SSH connections to router R1 itself from every host except Admin."],
+    note: ["-i: интерфейс входа, -o: интерфейс выхода, вместе они работают только в FORWARD. «Кроме» записывают восклицательным знаком перед параметром: ! -s 192.168.1.10. Другой верный вариант для b: сначала ACCEPT для Admin, затем DROP для всех.", "-i is the incoming interface and -o the outgoing one; they work together only in FORWARD. \"Except\" is an exclamation mark before the option: ! -s 192.168.1.10. Another correct answer to b: first ACCEPT for Admin, then DROP for everyone."],
+    req: [...part("a", ["Трафик eth1 → eth0 разрешён правилом", "Traffic eth1 → eth0 is allowed by a rule"], [[1, via("192.168.1.9", "8.8.8.8", { dp: 443, i: "eth1", o: "eth0" })], [1, via("192.168.1.9", "8.8.8.8", { ...PING, i: "eth1", o: "eth0" })]], [[3, via("8.8.8.8", "192.168.1.9", { dp: 443, i: "eth0", o: "eth1" })]]),
+      ...part("b", ["SSH к R1 от остальных узлов отброшен через DROP", "SSH to R1 from other hosts is dropped with DROP"], [["DROP", to("8.8.8.8", "198.51.100.1", { dp: 22 })], ["DROP", to("192.168.1.11", "192.168.1.1", { dp: 22, i: "eth1" })]], [[4, to("192.168.1.10", "192.168.1.1", { dp: 22, i: "eth1" })], [4, to("192.168.1.11", "192.168.1.1", { dp: 443, i: "eth1" })]])],
+    sol: `# a) in through eth1, out through eth0: FORWARD
+iptables -A FORWARD -i eth1 -o eth0 -j ACCEPT
+# b) to R1 itself: INPUT, ! means "except"
+iptables -A INPUT -p tcp ! -s 192.168.1.10 --dport 22 -j DROP` }
+);
 if (typeof module !== "undefined") module.exports = { IPT, SCEN };
